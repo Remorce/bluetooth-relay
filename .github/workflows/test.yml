@@ -1,0 +1,141 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+    paths: ['**.ps1', '**.py', 'linux/**', '.github/workflows/*.yml']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Run just one job
+        type: choice
+        options: [all, simulated, linux, window, cross, drivers]
+        default: all
+permissions:
+  contents: read
+jobs:
+  simulated:
+    if: contains(fromJSON('["", "all", "simulated"]'), inputs.only || '')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Logic, network and downloads
+        shell: powershell
+        run: ./tests/unit.ps1
+      - name: The real window
+        if: always()
+        shell: powershell
+        run: ./tests/window.ps1
+  linux:
+    if: contains(fromJSON('["", "all", "linux"]'), inputs.only || '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Logic
+        run: cd tests && python3 -B test_linux.py
+      - name: Get the kernel modules
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bluez xvfb xauth python3-gi gir1.2-gtk-3.0 librsvg2-common || true
+          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) || apt-cache search "$(uname -r)"
+          find /lib/modules/$(uname -r) -name 'vhci*' -o -name 'btusb*' -o -name 'bluetooth.ko*' -o -name 'usbip*'
+          grep -E 'CONFIG_(BT|USBIP_CORE|USBIP_VHCI_HCD|BT_HCIBTUSB)=' /boot/config-$(uname -r) || true
+      - name: The real kernel
+        run: |
+          sudo pip install -q --break-system-packages bumble bleak
+          sudo --preserve-env=GITHUB_ACTIONS python3 -B tests/linux_real.py
+  window:
+    if: contains(fromJSON('["", "all", "window"]'), inputs.only || '')
+    name: The Linux window (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Get a desktop
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb xauth dbus-x11 python3-gi gir1.2-gtk-3.0 librsvg2-common adwaita-icon-theme fonts-cantarell fonts-inter policykit-1 desktop-file-utils imagemagick weston sway grim >/dev/null
+      - name: Press its buttons
+        run: cd tests && xvfb-run -a dbus-run-session -- /usr/bin/python3 -B linux_window.py
+      - name: Press them on Wayland
+        if: always()
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          weston --backend=headless-backend.so --socket=test >/dev/null 2>&1 &
+          sleep 2
+          cd tests && GDK_BACKEND=wayland WAYLAND_DISPLAY=test dbus-run-session -- /usr/bin/python3 -B linux_window.py
+      - name: With real permission checks
+        if: always()
+        run: cd tests && xvfb-run -a dbus-run-session -- /usr/bin/python3 -B linux_window.py --password
+      - name: Draw every state
+        if: always()
+        run: |
+          cd tests && xvfb-run -a -s "-screen 0 1280x1024x24" dbus-run-session -- /usr/bin/python3 -B linux_window.py --pictures ../out/plain
+          cd ../out && for t in light dark; do
+            montage plain/$t-*.png -tile 4x -geometry +10+10 -background gray60 sheet-$t.png
+            montage plain/$t-10-sharing.png plain/$t-05-using.png -tile 2x -geometry +10+10 -background none linux-$t.png
+          done
+      - name: Draw every state on a Wayland desktop
+        if: always() && matrix.os != 'ubuntu-22.04'
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          printf 'output * mode 620x560\nfor_window [app_id=".*"] floating enable, border none\nexec swaymsg seat - cursor set 1 1\n' > /tmp/sway
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway > /tmp/sway.log 2>&1 &
+          sleep 3; tail -5 /tmp/sway.log; ls $XDG_RUNTIME_DIR
+          export GDK_BACKEND=wayland WAYLAND_DISPLAY=$(basename $(ls $XDG_RUNTIME_DIR/wayland-* | grep -v lock))
+          cd tests && dbus-run-session -- /usr/bin/python3 -B linux_window.py --pictures ../out/wayland
+          cd ../out && montage wayland/light-0*.png wayland/dark-0*.png -tile 6x -geometry +4+4 -background red sheet-wayland.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-${{ matrix.os }}
+          path: out
+          retention-days: 7
+  drivers:
+    if: contains(fromJSON('["", "all", "drivers"]'), inputs.only || '')
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [Share, Use]
+        os: [windows-latest]
+        include:
+          - { role: Use, os: windows-11-arm }
+    name: drivers (${{ matrix.role }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install, use and remove the real driver
+        shell: powershell
+        run: ./tests/drivers.ps1 -Role ${{ matrix.role }}
+  cross:
+    if: contains(fromJSON('["", "all", "cross"]'), inputs.only || '')
+    name: Linux and Windows together
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Linux
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = '1'
+          wsl.exe --version
+          wsl.exe --install -d Ubuntu-24.04 --no-launch --web-download
+          wsl.exe -l -v
+          wsl.exe -d Ubuntu-24.04 -u root -- bash -lc "apt-get update -qq && apt-get install -y -qq bluez python3-pip xvfb xauth python3-gi gir1.2-gtk-3.0 librsvg2-common >/dev/null && pip install -q --break-system-packages --ignore-installed bumble bleak && systemctl restart bluetooth"
+          python -m pip install -q bumble bleak
+      - name: Linux by itself
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = '1'
+          wsl.exe -d Ubuntu-24.04 -u root -- bash -lc "GITHUB_ACTIONS=true python3 -B tests/linux_real.py"
+          exit $LASTEXITCODE
+      - name: Share in both directions
+        shell: powershell
+        run: ./tests/cross.ps1

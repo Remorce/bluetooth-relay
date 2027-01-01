@@ -1,0 +1,1659 @@
+#!/usr/bin/env python3
+"""Bluetooth Relay for Linux.
+
+Share this computer's Bluetooth adapter over the home network, or use another
+computer's. Works with the Windows app and with other Linux computers.
+
+Sharing takes direct control of the adapter and presents it to the network as a
+standard USB Bluetooth adapter (USB/IP). It works however the adapter is wired:
+USB, a laptop's internal card, or a Raspberry Pi's built-in one.
+
+The commands need Python 3.8 and nothing else. Receiving also needs the kernel's vhci-hcd
+module, and the window needs GTK 3, which most desktops already have.
+"""
+import argparse
+import ctypes
+import errno
+import glob
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+VERSION = "0.3.0"
+PORT = 3240
+PROGRAM = "/usr/local/bin/bluetooth-relay"
+UNIT = "/etc/systemd/system/bluetooth-relay.service"
+CONFIG = "/etc/bluetooth-relay.json"
+MENU_ENTRY = "/usr/local/share/applications/bluetooth-relay.desktop"
+MENU_ICON = "/usr/local/share/icons/hicolor/scalable/apps/bluetooth-relay.svg"
+PASSWORD_PROMPT = "/usr/share/polkit-1/actions/io.github.Remorce.BluetoothRelay.policy"
+# Both are in /run, so they vanish on restart, and so does everything they describe.
+SHARING = "/run/bluetooth-relay-sharing.json"
+USING = "/run/bluetooth-relay-using.json"
+BUS_ID = re.compile(r"\d{1,3}-\d{1,3}(\.\d{1,3})*")
+
+SERVICE = f"""[Unit]
+Description=Share this computer's Bluetooth over the home network
+After=bluetooth.service network.target
+
+[Service]
+ExecStart={PROGRAM} serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+MENU = f"""[Desktop Entry]
+Type=Application
+Name=Bluetooth Relay
+Comment=Use one computer's Bluetooth from another
+Exec={PROGRAM} window
+Icon=bluetooth-relay
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=bluetooth-relay
+Actions=remove;
+
+[Desktop Action remove]
+Name=Remove Bluetooth Relay
+Exec={PROGRAM} window --remove
+"""
+
+# What the system's password prompt says when the window needs administrator rights.
+POLICY = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="io.github.Remorce.BluetoothRelay.manage">
+    <description>Share or swap this computer's Bluetooth</description>
+    <message>Bluetooth Relay needs your password to change this computer's Bluetooth.</message>
+    <icon_name>bluetooth-relay</icon_name>
+    <defaults><allow_any>auth_admin</allow_any><allow_inactive>auth_admin</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">{PROGRAM}</annotate>
+  </action>
+</policyconfig>
+"""
+FIREWALL = "The ufw firewall is on."
+
+
+class Problem(Exception):
+    """Something the user can act on. Shown without a traceback. The hint is for the terminal only."""
+
+    def __init__(self, text, hint=""):
+        super().__init__(text)
+        self.hint = hint
+
+
+# ---------------------------------------------------------------- Small helpers
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, text):
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text)
+
+
+def load(path):
+    try:
+        return json.loads(read(path) or "{}")
+    except ValueError:
+        return {}
+
+
+def save(path, values):
+    temporary = f"{path}.{os.getpid()}"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(values, f)
+    os.replace(temporary, path)
+
+
+def wait_until(test, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        result = test()
+        if result or time.monotonic() > end:
+            return result
+        time.sleep(0.25)
+
+
+def run(*command):
+    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+
+def receive(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        part = sock.recv(count - len(data))
+        if not part:
+            raise ConnectionError("closed")
+        data += part
+    return bytes(data)
+
+
+def keep_alive(sock):
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 25000)):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
+# ---------------------------------------------------------------- Bluetooth adapters
+AF_BLUETOOTH, BTPROTO_HCI = 31, 1
+USER_CHANNEL, CONTROL_CHANNEL = 1, 3
+HCIDEVDOWN = 0x400448CA
+
+
+class Adapter:
+    def __init__(self, name):
+        self.name = name
+        self.index = int(name[3:])
+        self.path = os.path.realpath(f"/sys/class/bluetooth/{name}/device")
+        # The device's own name stays the same when hci0 and hci1 trade places.
+        self.device = os.path.basename(self.path)
+
+    @property
+    def label(self):
+        product = read(f"{os.path.dirname(self.path)}/product")
+        driver = os.path.basename(os.path.realpath(f"{self.path}/driver"))
+        return f"{self.name}  {product or driver}"
+
+    @property
+    def switched_on(self):
+        """False if Bluetooth is turned off in the desktop's settings."""
+        return not any(read(p) == "1" for p in glob.glob(f"/sys/class/bluetooth/{self.name}/rfkill*/soft"))
+
+    def ready(self):
+        """True once Linux has finished starting the adapter."""
+        return self.index in started_adapters()
+
+
+def bluetooth_socket(index, channel):
+    """Python can't open these channels itself before 3.14, so this asks the C library."""
+    sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
+    address = struct.pack("<HHH", AF_BLUETOOTH, index, channel)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.bind(sock.fileno(), address, len(address)):
+        code = ctypes.get_errno()
+        sock.close()
+        raise OSError(code, os.strerror(code))
+    return sock
+
+
+def started_adapters():
+    """Adapter numbers known to Linux's Bluetooth manager. It only lists ones that started properly."""
+    try:
+        with bluetooth_socket(0xFFFF, CONTROL_CHANNEL) as s:
+            s.settimeout(3)
+            s.send(struct.pack("<HHH", 3, 0xFFFF, 0))   # Read Controller Index List
+            while True:
+                reply = s.recv(4096)
+                event, _, _, command, failed = struct.unpack("<HHHHB", reply[:9])
+                if command == 3 and event in (1, 2):
+                    return [] if failed or event == 2 else [n for n, in struct.iter_unpack("<H", reply[11:])]
+    except (OSError, struct.error):
+        return []
+
+
+def all_adapters():
+    names = [os.path.basename(p) for p in glob.glob("/sys/class/bluetooth/hci*")]
+    return [Adapter(n) for n in sorted(names) if re.fullmatch(r"hci\d+", n)]
+
+
+def own_adapters():
+    device = attached_device()
+    return [a for a in all_adapters() if not (device and f"/{device}/" in a.path + "/")]
+
+
+class Radio:
+    """Direct, exclusive control of an adapter. Linux takes it back when this closes,
+    even if the program is killed, so there is nothing to undo after a crash."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.sink = None
+        self.alive = True
+        for attempt in range(20):
+            self._power_off(adapter)
+            try:
+                self.sock = bluetooth_socket(adapter.index, USER_CHANNEL)
+                break
+            except OSError as e:
+                if e.errno == errno.ERFKILL:
+                    raise Problem("Bluetooth is switched off on this computer. Turn it on, or run: sudo rfkill unblock bluetooth") from None
+                if e.errno == errno.EUSERS:
+                    raise Problem(f"Another program is already in control of {adapter.name}.") from None
+                if e.errno != errno.EBUSY:
+                    raise Problem(f"Couldn't take control of {adapter.name}: {e.strerror}.") from None
+                if attempt == 19:   # Linux says busy until an adapter has started
+                    raise Problem(f"{adapter.name} isn't ready. Linux may not have been able to start it. Run 'sudo dmesg | tail' for the reason.") from None
+            time.sleep(0.5)
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    @staticmethod
+    def _power_off(adapter):
+        import fcntl
+        with socket.socket(AF_BLUETOOTH, socket.SOCK_RAW, BTPROTO_HCI) as s:
+            try:
+                fcntl.ioctl(s, HCIDEVDOWN, adapter.index)
+            except OSError:
+                pass   # taking control says what is wrong
+
+    def _listen(self):
+        try:
+            while True:
+                packet = self.sock.recv(65536)
+                if not packet:
+                    break
+                sink = self.sink
+                if sink:
+                    sink(packet)
+        except OSError:
+            pass
+        self.alive = False
+        self.sock.close()
+
+    def send(self, packet):
+        try:
+            self.sock.send(packet)
+        except OSError as e:
+            raise ConnectionError(str(e)) from None
+
+    def reset(self):
+        """Drops every Bluetooth connection, ready for the next computer."""
+        self.sink = None
+        try:
+            self.send(b"\x01\x03\x0c\x00")
+        except ConnectionError:
+            pass
+
+
+# ---------------------------------------------------------------- Sharing: a USB Bluetooth adapter over USB/IP
+BLUETOOTH = (0xE0, 1, 1)
+FULL_SPEED = 2
+COMMAND, ACL, VOICE, EVENT = 1, 2, 3, 4
+STALL, UNLINKED = -32, -104
+VENDOR, PRODUCT = 0x1209, 0x0001  # pid.codes' shared ID for testing
+DEVICE = struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x0200, *BLUETOOTH, 64, VENDOR, PRODUCT, 0x0100, 0, 1, 0, 1)
+STRINGS = {0: b"\x09\x04", 1: "Bluetooth Relay".encode("utf-16-le")}
+
+
+def _endpoint(address, kind, size, interval):
+    return struct.pack("<BBBBHB", 7, 5, address, kind, size, interval)
+
+
+def configuration(power=0xC0):
+    """power says self-powered and, by leaving out 0x20, that the adapter can't wake the computer.
+    USB/IP has no way to carry a wake-up, so an adapter put to sleep would miss messages."""
+    body = bytes([9, 4, 0, 0, 3, *BLUETOOTH, 0])
+    body += _endpoint(0x81, 3, 16, 1) + _endpoint(0x82, 2, 64, 0) + _endpoint(0x02, 2, 64, 0)
+    for alternate, size in enumerate((0, 9, 17, 25, 33, 49)):
+        body += bytes([9, 4, 1, alternate, 2, *BLUETOOTH, 0])
+        body += _endpoint(0x83, 1, size, 1) + _endpoint(0x03, 1, size, 1)
+    return struct.pack("<BBHBBBBB", 9, 2, 9 + len(body), 2, 1, 0, power, 50) + body
+
+
+CONFIGURATION = configuration()
+
+
+def describe(bus_id, device_class=BLUETOOTH, interfaces=2):
+    """The USB/IP record for a device, as used when listing and attaching."""
+    bus, _, device = bus_id.partition("-")
+    numbers = [int(x) if x.isdigit() else 1 for x in (bus, device)]
+    record = f"/bluetooth-relay/{bus_id}".encode().ljust(256, b"\0") + bus_id.encode().ljust(32, b"\0")
+    record += struct.pack(">IIIHHH", *numbers, FULL_SPEED, VENDOR, PRODUCT, 0x0100)
+    return record + bytes([*device_class, 1, 1, interfaces])
+
+
+class Session:
+    """One computer using the radio. Turns its USB traffic into Bluetooth packets and back."""
+
+    def __init__(self, sock, radio, log=lambda text: None):
+        self.sock, self.radio, self.log = sock, radio, log
+        self.lock = threading.Lock()
+        self.packets = {1: deque(), 2: deque()}   # from the radio: events, data
+        self.reads = {1: deque(), 2: deque(), 3: deque()}   # the other computer's open reads
+
+    def _reply(self, seq, data=b"", status=0, length=None, packets=0):
+        length = len(data) if length is None else length
+        self.sock.sendall(struct.pack(">IIIIIiiIII8x", 3, seq, 0, 0, 0, status, length, 0, packets, 0) + data)
+
+    def _deliver(self, endpoint):
+        packets, reads = self.packets[endpoint], self.reads[endpoint]
+        while packets and reads:
+            seq, size = reads.popleft()
+            packet = packets.popleft()
+            if len(packet) > size:
+                packets.appendleft(packet[size:])
+            self._reply(seq, packet[:size])
+
+    def from_radio(self, packet):
+        endpoint = {EVENT: 1, ACL: 2}.get(packet[0])
+        if not endpoint:
+            return   # voice isn't carried
+        with self.lock:
+            self.packets[endpoint].append(packet[1:])
+            try:
+                self._deliver(endpoint)
+            except OSError:
+                pass   # run() notices the lost connection
+
+    def _control(self, seq, setup, payload, size):
+        kind, request, value, index, _ = struct.unpack("<BBHHH", setup)
+        if kind & 0x60 == 0x20 and not kind & 0x80:
+            self.radio.send(bytes([COMMAND]) + payload)
+            return self._reply(seq, length=len(payload))
+        self.log(f"control {kind:02x} {request:02x} {value:04x} {index:04x}")
+        if kind == 0x80 and request == 6:
+            data = {1: DEVICE, 2: CONFIGURATION}.get(value >> 8)
+            if value >> 8 == 3 and value & 255 in STRINGS:
+                text = STRINGS[value & 255]
+                data = bytes([2 + len(text), 3]) + text
+            return self._reply(seq, data[:size]) if data else self._reply(seq, status=STALL)
+        if kind & 0x80:
+            answers = {0: bytes(2), 8: b"\x01", 10: b"\x00"}   # status, configuration, interface
+            data = answers.get(request)
+            return self._reply(seq, data[:size]) if data else self._reply(seq, status=STALL)
+        return self._reply(seq, length=len(payload))
+
+    def _unlink(self, seq, target):
+        found = False
+        for reads in self.reads.values():
+            for item in list(reads):
+                if item[0] == target:
+                    reads.remove(item)
+                    found = True
+        self.sock.sendall(struct.pack(">IIIIIi24x", 4, seq, 0, 0, 0, UNLINKED if found else 0))
+
+    def run(self):
+        self.radio.sink = self.from_radio
+        while True:
+            head = receive(self.sock, 48)
+            command, seq, _, incoming, endpoint = struct.unpack(">IIIII", head[:20])
+            if command == 2:
+                with self.lock:
+                    self._unlink(seq, struct.unpack(">I", head[20:24])[0])
+                continue
+            size, _, count = struct.unpack(">iii", head[24:36])
+            if command != 1 or not 0 <= size <= 1 << 20 or count > 1024:
+                raise ConnectionError("unexpected data")
+            payload = receive(self.sock, size) if size and not incoming else b""
+            frames = receive(self.sock, 16 * count) if count > 0 else b""
+            with self.lock:
+                if endpoint == 0:
+                    self._control(seq, head[40:48], payload, size)
+                elif incoming and endpoint in self.reads:
+                    self.reads[endpoint].append((seq, size))
+                    if endpoint in self.packets:
+                        self._deliver(endpoint)
+                elif not incoming and endpoint == 2:
+                    self.radio.send(bytes([ACL]) + payload)
+                    self._reply(seq, length=len(payload))
+                elif not incoming and endpoint == 3:
+                    done = b"".join(frames[i:i + 8] + frames[i + 4:i + 8] + bytes(4) for i in range(0, len(frames), 16))
+                    self._reply(seq, done, length=len(payload), packets=max(count, 0))
+                else:
+                    self._reply(seq, status=STALL)
+
+
+class Server:
+    """Answers other computers: what is shared here, and connecting to it."""
+    BUS = "1-1"
+
+    def __init__(self, only=None, log=lambda text: None):
+        self.only, self.log = only, log
+        self.radio = None
+        self.client = None
+        self.lock = threading.Lock()
+        self.changed = lambda: None
+
+    def allowed(self, peer):
+        address = ipaddress.ip_address(peer)
+        if self.only and not address.is_loopback:
+            return peer == self.only
+        return address.is_private or address.is_link_local
+
+    def handle(self, sock, peer):
+        try:
+            if not self.allowed(peer):
+                self.log(f"refused {peer}")
+                return
+            sock.settimeout(10)
+            _, code, _ = struct.unpack(">HHI", receive(sock, 8))
+            radio = self.radio if self.radio and self.radio.alive else None
+            if code == 0x8005:
+                devices = [describe(self.BUS) + bytes([*BLUETOOTH, 0]) * 2] if radio else []
+                sock.sendall(struct.pack(">HHII", 0x0111, 5, 0, len(devices)) + b"".join(devices))
+            elif code == 0x8003:
+                wanted = receive(sock, 32).rstrip(b"\0")
+                if not radio or wanted != self.BUS.encode():
+                    sock.sendall(struct.pack(">HHI", 0x0111, 3, 4))
+                elif not self._claim(sock, peer):
+                    sock.sendall(struct.pack(">HHI", 0x0111, 3, 2))
+                else:
+                    self._serve(sock, peer, radio)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    def _claim(self, sock, peer):
+        """One computer at a time, but the same one may reconnect after its link dropped."""
+        with self.lock:
+            current = self.client
+            if current and current[1] != peer:
+                return False
+            if current:
+                try:
+                    current[0].shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        if current and not wait_until(lambda: self.client is not current, 5):
+            return False
+        with self.lock:
+            if self.client:
+                return False
+            self.client = (sock, peer)
+            return True
+
+    def _serve(self, sock, peer, radio):
+        try:
+            sock.sendall(struct.pack(">HHI", 0x0111, 3, 0) + describe(self.BUS))
+            keep_alive(sock)
+            sock.settimeout(None)
+            self.log(f"{peer} connected")
+            self.changed()
+            Session(sock, radio).run()
+        except OSError:
+            pass
+        finally:
+            radio.reset()
+            with self.lock:
+                self.client = None
+            self.log(f"{peer} disconnected")
+            self.changed()
+
+
+def choose_adapter(wanted):
+    adapters = all_adapters() if wanted else own_adapters()
+    if wanted:
+        adapters = [a for a in adapters if wanted in (a.name, a.device)]
+        if not adapters:
+            raise Problem(f"The adapter {wanted} isn't here. Run 'bluetooth-relay status' to see the adapters.")
+    if not adapters:
+        raise Problem("No Bluetooth adapter was found.")
+    if len(adapters) > 1:
+        names = "\n".join(f"  {a.label}" for a in adapters)
+        raise Problem(f"This computer has more than one adapter. Pick one with --adapter, such as --adapter {adapters[0].name}:\n{names}")
+    return adapters[0]
+
+
+def serve(_):
+    """The background service behind 'share'."""
+    need_root()
+    config = load(CONFIG)
+    server = Server(config.get("only"), log=lambda text: print(text, flush=True))
+    problem = [""]
+
+    def report():
+        radio = server.radio if server.radio and server.radio.alive else None
+        save(SHARING, {"adapter": radio.adapter.label if radio else "", "client": server.client[1] if server.client else "", "problem": problem[0]})
+
+    server.changed = report
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    awake = None
+    if shutil.which("systemd-inhibit"):
+        awake = subprocess.Popen(["systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=Bluetooth Relay", "--why=Sharing Bluetooth", "sleep", "infinity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(("", PORT))
+        except OSError:
+            raise Problem(f"Port {PORT} is in use. Another USB/IP program, such as usbipd, may be running.") from None
+        listener.listen(8)
+        listener.settimeout(2)
+        while True:
+            if not server.radio or not server.radio.alive:
+                before = problem[0]
+                try:
+                    server.radio = Radio(choose_adapter(config.get("adapter")))
+                    problem[0] = ""
+                    print(f"sharing {server.radio.adapter.label}", flush=True)
+                except Problem as e:
+                    problem[0] = str(e)
+                    if problem[0] != before:
+                        print(problem[0], flush=True)
+                report()
+            try:
+                sock, peer = listener.accept()
+            except socket.timeout:
+                continue
+            threading.Thread(target=server.handle, args=(sock, peer[0]), daemon=True).start()
+    except Problem as e:
+        problem[0] = str(e)
+        report()
+        raise
+    finally:
+        if awake:
+            awake.terminate()
+
+
+# ---------------------------------------------------------------- Receiving: attach another computer's adapter
+VHCI = "/sys/devices/platform/vhci_hcd.0"
+
+
+def vhci_ports():
+    """Linux's virtual USB ports: (number, hub speed, free, local device name)."""
+    ports = []
+    for line in read(f"{VHCI}/status").splitlines():
+        f = line.split()
+        if len(f) >= 7 and f[0] in ("hs", "ss"):
+            ports.append((int(f[1]), f[0], int(f[2]) == 4, f[6]))
+    return ports
+
+
+def attached_device():
+    """The local name, such as 3-1, of the adapter this program attached, or None."""
+    port = load(USING).get("port")
+    for number, _, free, device in vhci_ports():
+        if number == port and not free and BUS_ID.fullmatch(device) and device != "0-0":
+            return device
+    return None
+
+
+def remote_adapter():
+    device = attached_device()
+    return next((a for a in all_adapters() if device and f"/{device}/" in a.path + "/"), None)
+
+
+def shared_by(address):
+    """Bus IDs of the Bluetooth adapters an address is sharing. None if nothing there speaks USB/IP."""
+    try:
+        with socket.create_connection((address, PORT), timeout=1.5) as s:
+            s.settimeout(4)
+            s.sendall(struct.pack(">HHI", 0x0111, 0x8005, 0))
+            _, code, status, count = struct.unpack(">HHII", receive(s, 12))
+            if code != 5 or status:
+                return None
+            found = []
+            for _ in range(min(count, 256)):
+                record = receive(s, 312)
+                classes = [tuple(record[306:309])]
+                classes += [tuple(receive(s, 4)[:3]) for _ in range(record[311])]
+                bus_id = record[256:288].rstrip(b"\0").decode("ascii", "replace")
+                if BLUETOOTH in classes and BUS_ID.fullmatch(bus_id):
+                    found.append(bus_id)
+            return found
+    except (OSError, struct.error):
+        return None
+
+
+def home_networks():
+    networks = []
+    try:
+        interfaces = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global").stdout)
+    except (OSError, ValueError):
+        return networks
+    for i in interfaces:
+        if re.match(r"(docker|br-|veth|virbr|tun|tap|wg|tailscale|proton|cni|flannel)", i.get("ifname", "")):
+            continue
+        for a in i.get("addr_info", []):
+            if a.get("local"):
+                networks.append(a["local"])
+    return networks
+
+
+def find_sharer(known):
+    if known and shared_by(known):
+        return known
+    idle = None
+    for mine in home_networks():
+        others = [str(h) for h in ipaddress.ip_network(f"{mine}/24", strict=False).hosts() if str(h) != mine]
+        with ThreadPoolExecutor(64) as pool:
+            for address, found in zip(others, pool.map(shared_by, others)):
+                if found:
+                    return address
+                if found is not None:
+                    idle = address
+    if idle:
+        raise Problem(f"The computer at {idle} was found, but it isn't sharing its Bluetooth. Start sharing there first.")
+    raise Problem("The other computer wasn't found. Check that it's on, on the same network, and sharing its Bluetooth.",
+                  "If you know its address, run: sudo bluetooth-relay use ADDRESS")
+
+
+def load_vhci():
+    if os.path.isdir(VHCI):
+        return
+    result = run("modprobe", "vhci-hcd")
+    if os.path.isdir(VHCI):
+        return
+    release = os.uname().release
+    system = read("/etc/os-release")
+    hint = "Your distribution may have it in an extra kernel modules package."
+    if re.search(r"^ID(_LIKE)?=.*ubuntu", system, re.M):
+        hint = f"On Ubuntu 24.04 and older, try: sudo apt install linux-modules-extra-{release}"
+    elif re.search(r"^ID(_LIKE)?=.*(fedora|rhel)", system, re.M):
+        hint = "Try: sudo dnf install kernel-modules-extra"
+    raise Problem(f"This Linux kernel is missing the vhci-hcd module, which receiving needs. {hint}\n{result.stdout.strip()}".strip())
+
+
+def turn_off(adapter):
+    """Returns what turn_on needs to undo this. A restart undoes it too."""
+    driver = os.path.realpath(f"{adapter.path}/driver")
+    if os.path.exists(f"{driver}/unbind"):
+        write(f"{driver}/unbind", adapter.device)
+        return {"driver": driver, "device": adapter.device}
+    for switch in glob.glob(f"/sys/class/bluetooth/{adapter.name}/rfkill*/soft"):
+        write(switch, "1")
+        return {"switch": switch}
+    raise Problem(f"Couldn't turn off {adapter.name}.")
+
+
+def turn_on(item):
+    if "switch" in item:
+        if os.path.exists(item["switch"]):
+            write(item["switch"], "0")
+        return
+    name = item["device"]
+    for attempt in range(8):
+        if os.path.exists(f"{item['driver']}/{name}") or not glob.glob(f"/sys/bus/*/devices/{name}"):
+            return   # back, or unplugged
+        try:
+            write(f"{item['driver']}/bind", name)
+        except OSError:   # an adapter that has gone to sleep can refuse the first time
+            if attempt == 7:
+                raise
+            time.sleep(0.5)
+
+
+def attach(address, bus_id):
+    sock = socket.create_connection((address, PORT), timeout=10)
+    try:
+        sock.sendall(struct.pack(">HHI", 0x0111, 0x8003, 0) + bus_id.encode().ljust(32, b"\0"))
+        _, code, status = struct.unpack(">HHI", receive(sock, 8))
+        if code != 3 or status:
+            raise Problem("The other computer refused. Another computer may already be using its Bluetooth." if status == 2 else "The other computer refused to connect its adapter.")
+        bus, number, speed = struct.unpack(">III", receive(sock, 312)[288:300])
+        keep_alive(sock)
+        sock.settimeout(None)
+        os.set_blocking(sock.fileno(), True)
+        hub = "ss" if speed >= 5 else "hs"
+        for port, kind, free, _ in vhci_ports():
+            if not free or kind != hub:
+                continue
+            try:
+                write(f"{VHCI}/attach", f"{port} {sock.fileno()} {bus << 16 | number} {speed}")
+                return port
+            except OSError as e:
+                if e.errno != errno.EBUSY:
+                    raise Problem(f"Linux refused the adapter: {e.strerror}.") from None
+        raise Problem("No free virtual USB port.")
+    except OSError as e:
+        raise Problem(f"The connection to {address} failed: {e}.") from None
+    finally:
+        sock.close()   # the kernel keeps its own hold on the connection
+
+
+def keep_awake():
+    """Linux puts idle USB adapters to sleep, and USB/IP can't wake them for an incoming message."""
+    device = attached_device()
+    if device:
+        try:
+            write(f"/sys/bus/usb/devices/{device}/power/control", "on")
+        except OSError:
+            pass
+    return bool(device)
+
+
+def detach(port):
+    if port is None:
+        return
+    try:
+        write(f"{VHCI}/detach", str(port))
+    except OSError:
+        pass   # already gone
+
+
+def use(args):
+    need_root()
+    if sharing_active():
+        raise Problem("This computer is sharing its own Bluetooth. Stop sharing first.", "To stop: sudo bluetooth-relay stop")
+    if remote_adapter():
+        raise Problem("Already using another computer's Bluetooth.", "To switch back: sudo bluetooth-relay stop")
+    load_vhci()
+    config = load(CONFIG)
+    if args.address:
+        try:
+            address = str(ipaddress.ip_address(args.address))
+        except ValueError:
+            raise Problem(f"{args.address} isn't an IP address.") from None
+    else:
+        print("Looking for the other computer...")
+        address = find_sharer(config.get("sharer"))
+    found = shared_by(address)
+    if found is None:
+        raise Problem(f"Nothing is sharing at {address}. Check that it's on and sharing its Bluetooth.")
+    if not found:
+        raise Problem(f"The computer at {address} isn't sharing its Bluetooth. Start sharing there first.")
+
+    state = load(USING)   # from a link that dropped: this computer's adapters are still off
+    state.setdefault("off", [])
+    detach(state.pop("port", None))
+    try:
+        for adapter in own_adapters():
+            print(f"Turning off this computer's Bluetooth ({adapter.name})...")
+            state["off"].append(turn_off(adapter))
+            save(USING, state)
+        print(f"Connecting to {address}...")
+        state["port"] = attach(address, found[0])
+        state["address"] = address
+        save(USING, state)
+        wait_until(keep_awake, 20)
+        if not wait_until(lambda: (remote_adapter() or False) and remote_adapter().ready(), 60):
+            raise Problem("Linux didn't start the other computer's adapter in time. Run 'sudo dmesg | tail' for the reason.")
+    except (Problem, OSError, KeyboardInterrupt) as e:
+        restore(state)
+        text = "Cancelled." if isinstance(e, KeyboardInterrupt) else str(e)
+        raise Problem(text + ("\nThis computer's own Bluetooth is back on." if state["off"] else "")) from None
+    config["sharer"] = address
+    save(CONFIG, config)
+    print("Using the other computer's Bluetooth. Connect to your device as if it were next to this computer.")
+    print("To switch back: sudo bluetooth-relay stop")
+
+
+def restore(state):
+    detach(state.get("port"))
+    failed = []
+    for item in state.get("off", []):
+        try:
+            turn_on(item)
+        except OSError as e:
+            failed.append(e.strerror)
+    if failed:
+        raise Problem(f"This computer's own Bluetooth didn't come back on ({failed[0]}). Restarting the computer will fix it.")
+    if os.path.exists(USING):
+        os.remove(USING)
+
+
+# ---------------------------------------------------------------- Window: what it says
+def program_version(text):
+    found = re.search(r'^VERSION = "([\d.]+)"', text, re.M)
+    return tuple(int(x) for x in found.group(1).split(".")) if found else ()
+
+
+def installed():
+    """True if this version, or a newer one, is installed."""
+    there = read(PROGRAM)
+    return bool(there) and (there == read(__file__) or program_version(there) > program_version(f'VERSION = "{VERSION}"'))
+
+
+def window_status(role):
+    """What is happening now. Mode is Setup, Off or On. Works without administrator rights."""
+    using = load(USING)
+    sharing = load(SHARING) if sharing_active() else None
+    # What is really going on wins over what the window was last used for.
+    role = "share" if sharing is not None else "use" if using else role
+    own = own_adapters()
+    result = {"role": role, "mode": "Off", "linked": False, "own": bool(own), "problem": "", "there": "Not connected"}
+    if sharing is not None:
+        client = sharing.get("client")
+        result.update(mode="On", linked=bool(client), problem=sharing.get("problem", ""), there=client or "Not connected")
+        result["here"] = "Bluetooth in use remotely" if client else "Bluetooth shared" if sharing.get("adapter") else "No adapter"
+        return result
+    if not using and not installed():
+        result.update(mode="Setup", here="Not set up", there="", update=os.path.exists(PROGRAM))
+        return result
+    if role == "share":
+        result["here"] = "Bluetooth not shared" if own else "No adapter"
+        return result
+    result["own"] = bool(own or using.get("off"))
+    result["here"] = "No Bluetooth of its own" if not result["own"] else "Own Bluetooth on" if any(a.switched_on for a in own) else "Own Bluetooth off"
+    if using:
+        linked = bool(remote_adapter())
+        result.update(mode="On", linked=linked, there="Connected" if linked else "Not connected")
+    return result
+
+
+def window_view(status, adapters=1, chosen=True, note=""):
+    """The words and buttons for a status. Link is off, busy (moving) or on (solid)."""
+    v = {"title": "", "body": "", "link": "off", "primary": "", "do": "", "quiet": False, "secondary": "", "instead": "",
+         "problem": False, "role": status["role"], "here": status["here"], "there": status["there"]}
+    share, own = status["role"] == "share", status["own"]
+    if status["mode"] == "Setup":
+        if status.get("update"):
+            v.update(title="Update Bluetooth Relay", body="An older version is installed on this computer. This replaces it.", primary="Update", do="install")
+        else:
+            v.update(title="Install Bluetooth Relay", body="This adds Bluetooth Relay to this computer's apps. Linux will ask for your password.", primary="Install", do="install")
+    elif status["mode"] == "Off" and not share:
+        v.update(title="Ready to connect", primary="Use remote Bluetooth", do="use",
+                 body="Start sharing on the other computer first." + (" This computer's own Bluetooth turns off while you're connected." if own else ""))
+    elif status["mode"] == "Off":
+        v.update(title="Ready to share", body="The other computer can use this one's Bluetooth while sharing is on.", primary="Share Bluetooth", do="share")
+        if not adapters:
+            v.update(title="No Bluetooth adapter found", body="Turn Bluetooth on, or plug in a USB Bluetooth dongle.", primary="Check again", do="check")
+        elif not chosen:
+            v.update(title="Choose an adapter", body="This computer has more than one Bluetooth adapter. Pick the one to share.")
+    elif share:
+        v.update(primary="Stop sharing", do="stop", quiet=True)
+        if status["problem"]:
+            v.update(title="Sharing is interrupted", body=status["problem"], problem=True)
+        elif status["linked"]:
+            v.update(title="Sharing Bluetooth", body="The other computer is using this one's Bluetooth. Sharing carries on if you close this window.", link="on")
+        else:
+            v.update(title="Waiting for the other computer", body="Press Use remote Bluetooth there. Sharing carries on if you close this window." + (f"\n\n{note}" if note else ""), link="busy")
+    else:
+        back = "Switch back" if own else "Disconnect"
+        if status["linked"]:
+            v.update(title="Using remote Bluetooth", body="Connect to your device as if it were next to this computer.", link="on", primary=back, do="stop", quiet=True)
+        else:
+            v.update(title="Link lost", primary="Reconnect", do="use", secondary=back, instead="stop",
+                     body="The other computer isn't connected. Check that it's still sharing." + (" You can switch back to this computer's own Bluetooth at any time." if own else ""))
+    return v
+
+
+# ---------------------------------------------------------------- Window: administrator rights
+class Declined(Exception):
+    """The password prompt was cancelled."""
+
+
+def helper(_):
+    """Runs commands for the window, which has no administrator rights itself. One password covers
+    everything until the window closes."""
+    need_root()
+
+    def say(**message):
+        try:
+            print(json.dumps(message), flush=True)
+        except OSError:
+            pass   # the window has gone; still finish what was started
+
+    say(ready=True)
+    for line in sys.stdin:
+        command = json.loads(line)
+        if command[0] not in ("install", "uninstall", "share", "use", "stop"):
+            say(done=True, error="Unknown command.")
+            continue
+        program = os.path.realpath(__file__) if command[0] == "install" else PROGRAM
+        with tempfile.TemporaryFile("w+") as errors:
+            p = subprocess.Popen([sys.executable, "-I", "-u", program, *command], env={**os.environ, "BLUETOOTH_RELAY_WINDOW": "1"},
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, universal_newlines=True)
+            for text in p.stdout:
+                say(progress=text.strip())
+            failed = p.wait()
+            errors.seek(0)
+            lines = errors.read().strip().splitlines()
+        error = "\n".join(lines[-1:] if lines and lines[0].startswith("Traceback") else lines)
+        say(done=True, error=(error or "Something went wrong.") if failed else "")
+
+
+class Administrator:
+    """The window's side of helper()."""
+
+    def __init__(self):
+        self.process = None
+
+    def _start(self):
+        # -I keeps Python from loading anything out of the folder the program was copied to.
+        command = [PROGRAM, "helper"] if installed() else [sys.executable, "-I", os.path.realpath(__file__), "helper"]
+        if os.geteuid() != 0:
+            if not shutil.which("pkexec"):
+                raise Problem("This computer has no way to ask for your password here (pkexec is missing). Use the commands in a terminal instead: sudo bluetooth-relay --help")
+            command.insert(0, "pkexec")
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True)
+        if not self.process.stdout.readline():
+            code = self.process.wait()
+            self.process = None
+            if code == 126:
+                raise Declined
+            raise Problem("Linux didn't give permission. Changing Bluetooth needs an administrator's password.")
+
+    def run(self, command, report):
+        if not self.process or self.process.poll() is not None:
+            self._start()
+        try:
+            self.process.stdin.write(json.dumps(command) + "\n")
+            self.process.stdin.flush()
+            for line in self.process.stdout:
+                message = json.loads(line)
+                if message.get("progress"):
+                    report(message["progress"])
+                if message.get("done"):
+                    if message["error"]:
+                        raise Problem(message["error"])
+                    return
+        except OSError:
+            pass
+        self.process = None
+        raise Problem("The part with administrator rights stopped unexpectedly. Try again.")
+
+    def close(self):
+        if self.process:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- Window: how it looks
+APP_ID = "io.github.Remorce.BluetoothRelay"
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<rect width="256" height="256" rx="56" fill="#1d5fd1"/><path d="M72 128h90" stroke="#fff" stroke-width="20"/>
+<circle cx="72" cy="128" r="35" fill="#fff"/><circle cx="184" cy="128" r="26.5" fill="#1d5fd1" stroke="#fff" stroke-width="21"/></svg>
+"""
+PICTURE = """<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 -4 44 44"><path d="{}" fill="none"
+stroke="{}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"""
+LAPTOP = "M8,6 H36 A2,2 0 0 1 38,8 V26 H6 V8 A2,2 0 0 1 8,6 Z M2,26 H42 V28 A3,3 0 0 1 39,31 H5 A3,3 0 0 1 2,28 Z"
+DESKTOP = "M6,3 H38 A2,2 0 0 1 40,5 V24 A2,2 0 0 1 38,26 H6 A2,2 0 0 1 4,24 V5 A2,2 0 0 1 6,3 Z M22,26 V33 M14,33 H30"
+LIGHT = dict(window="#FAFAFB", surface="#FFFFFF", hover="#F0F1F3", edge="#D3D6DB", ink="#17191C", sub="#5A5F67", link="#1D5FD1",
+             fill="#17191C", fillhover="#33373E", onfill="#FFFFFF", alert="#B3261E")
+DARK = dict(window="#1B1C1F", surface="#25272B", hover="#2D3035", edge="#42464D", ink="#F2F3F5", sub="#A9AEB6", link="#6BA1FF",
+            fill="#F2F3F5", fillhover="#D9DBDF", onfill="#17191C", alert="#FF9A8F")
+# Sizes are in points so that they follow the desktop's text size. 10.5pt is normally 14 pixels.
+STYLE = """
+window.relay { background-color: @window; color: @ink; font-size: 10.5pt; }
+window.relay headerbar { background: @window; border: none; box-shadow: none; min-height: 40px; padding: 0 6px 0 14px; color: @ink; }
+window.relay headerbar button { color: @ink; text-shadow: none; -gtk-icon-shadow: none; }
+window.relay.solid-csd decoration { background: @window; border: 1px solid @edge; box-shadow: none; }
+.relay .name { font-size: 9pt; font-weight: normal; }
+.relay .title { font-size: 16.5pt; font-weight: 600; padding: 0; }
+.relay .strong { font-weight: 600; }
+.relay .small { font-size: 9.75pt; }
+.relay .sub { color: @sub; }
+.relay .alert { color: @alert; }
+.relay .page button { all: unset; border-radius: 7px; border: 1px solid @edge; background-color: @surface; color: @ink; }
+.relay .page button:focus { outline: 2px solid @link; outline-offset: 1px; -gtk-outline-radius: 9px; }
+.relay .page button:hover { background-color: @hover; }
+.relay .page button:active { opacity: 0.82; }
+.relay .page button:disabled { opacity: 0.42; }
+.relay .page button.main { min-height: 42px; font-weight: 600; }
+.relay .page button.solid { background-color: @fill; border-color: @fill; color: @onfill; }
+.relay .page button.solid:hover { background-color: @fillhover; border-color: @fillhover; }
+.relay .page button.row { min-height: 82px; padding: 0 18px; }
+.relay .page button.text { min-height: 30px; padding: 0 10px; border: none; background-color: transparent; color: @sub; font-size: 9.75pt; }
+.relay .page button.text:hover { background-color: @hover; color: @ink; }
+.relay .page combobox button { min-height: 38px; padding: 0 13px; }
+.relay .page combobox arrow { min-width: 14px; min-height: 14px; color: @sub; -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); }
+.relay .link { min-height: 10px; background-image: linear-gradient(@edge, @edge); background-size: 100% 2px; background-position: 0 50%; background-repeat: no-repeat; }
+.relay .link.busy { background-image: linear-gradient(to right, @link 50%, alpha(@link, 0) 50%), linear-gradient(@edge, @edge);
+  background-size: 24px 2px, 100% 2px; background-position: 0 50%, 0 50%; background-repeat: repeat-x, no-repeat; }
+.relay .link.on { background-image: linear-gradient(@link, @link), linear-gradient(@edge, @edge);
+  background-size: 100% 2px, 100% 2px; background-position: 0 50%, 0 50%; background-repeat: no-repeat, no-repeat; }
+.relay .link.on.left { background-position: 100% 50%, 0 50%; }
+@keyframes flow-right { from { background-position: 0 50%, 0 50%; } to { background-position: 24px 50%, 0 50%; } }
+@keyframes flow-left { from { background-position: 24px 50%, 0 50%; } to { background-position: 0 50%, 0 50%; } }
+@keyframes join { from { background-size: 0% 2px, 100% 2px; } to { background-size: 100% 2px, 100% 2px; } }
+.relay .link.moves.busy { animation: flow-right 900ms linear infinite; }
+.relay .link.moves.busy.left { animation-name: flow-left; }
+.relay .link.moves.on { animation: join 420ms cubic-bezier(0.16, 1, 0.3, 1); }
+"""
+Gdk = GdkPixbuf = Gio = GLib = Gtk = Pango = None
+
+
+def load_toolkit():
+    global Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+    except (ImportError, ValueError):
+        system = " ".join(re.findall(r"^ID(?:_LIKE)?=(.*)$", read("/etc/os-release"), re.M))
+        commands = {"debian": "sudo apt install python3-gi gir1.2-gtk-3.0", "fedora": "sudo dnf install python3-gobject gtk3",
+                    "arch": "sudo pacman -S python-gobject gtk3", "suse": "sudo zypper install python3-gobject typelib-1_0-Gtk-3_0"}
+        hint = next((f"Try: {c}" for name, c in commands.items() if name in system), "Install GTK 3 and PyGObject with your package manager.")
+        raise Problem(f"The window needs GTK 3 for Python, which isn't here. {hint}\nEverything also works without the window: bluetooth-relay --help") from None
+    if not Gdk.Display.get_default():
+        raise Problem("There is no desktop to open a window on. Use the commands instead: bluetooth-relay --help")
+
+
+def desktop_palette():
+    """The window's colors, light or dark to match the desktop."""
+    answers = {}
+    for key in ("color-scheme", "contrast"):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            answers[key] = bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read",
+                                         GLib.Variant("(ss)", ("org.freedesktop.appearance", key)), None, Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+        except GLib.Error:
+            break   # an older or simpler desktop; go by its GTK theme
+    settings = Gtk.Settings.get_default()
+    theme = (settings.props.gtk_theme_name or "").lower()
+    dark = answers.get("color-scheme") == 1 or not answers.get("color-scheme") and (settings.props.gtk_application_prefer_dark_theme or "dark" in theme or "inverse" in theme)
+    palette = dict(DARK if dark else LIGHT)
+    if answers.get("contrast") == 1 or "highcontrast" in theme:
+        palette.update(edge=palette["ink"], sub=palette["ink"], alert=palette["ink"])
+    return palette
+
+
+class Window:
+    WORDS = {
+        "install": ("Setting up", "Setup didn't finish"),
+        "share": ("Starting", "Couldn't start sharing"),
+        "use": ("Connecting", "Couldn't connect"),
+        "unshare": ("Stopping", "Couldn't stop sharing"),
+        "stop": ("Switching back", "Couldn't switch back"),
+        "uninstall": ("Removing", "Couldn't remove Bluetooth Relay"),
+    }
+
+    def __init__(self, application=None, palette=None):
+        self.administrator = Administrator()
+        self.worker = ThreadPoolExecutor(1)   # one lasting thread: pkexec stops if the thread that started it ends
+        self.settings_path = os.path.join(GLib.get_user_config_dir(), "bluetooth-relay.json")
+        self.settings = load(self.settings_path)
+        self.busy = False
+        self.prompt = None   # close or remove, while asking about it
+        self.problem = None
+        self.note = ""
+        self.view = None
+        self.adapters = None
+        self.filling = False
+        self._build(application, palette or desktop_palette())
+        GLib.timeout_add_seconds(2, self._tick)
+
+    # ---- Building
+    def _label(self, parent, text="", style="", wrap=False, right=False, **margins):
+        label = Gtk.Label(label=text, xalign=1 if right else 0, yalign=0)
+        for name in style.split():
+            label.get_style_context().add_class(name)
+        if wrap:
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_max_width_chars(1)   # the window sets the width, not the text
+            if hasattr(Pango, "attr_line_height_new") and "title" not in style:
+                spacing = Pango.AttrList()
+                spacing.insert(Pango.attr_line_height_new(1.12))
+                label.set_attributes(spacing)
+        label.props.margin_top = margins.get("top", 0)
+        label.props.margin_bottom = margins.get("bottom", 0)
+        parent.pack_start(label, False, False, 0)
+        return label
+
+    def _button(self, style, action, child=None):
+        button = Gtk.Button()
+        for name in style.split():
+            button.get_style_context().add_class(name)
+        if child:
+            button.add(child)
+        button.connect("clicked", lambda _: action())
+        return button
+
+    def _picture(self, name):
+        """GTK draws a file sharply at any display scale, so the drawings are kept as files."""
+        image = Gtk.Image.new_from_gicon(self.pictures[name], Gtk.IconSize.DND)
+        image.set_pixel_size(44)
+        return image
+
+    def _build(self, application, palette):
+        self.folder = tempfile.TemporaryDirectory(prefix="bluetooth-relay-")
+        self.pictures = {}
+        for name, text in (("icon", ICON), ("laptop", PICTURE.format(LAPTOP, palette["ink"])), ("desktop", PICTURE.format(DESKTOP, palette["ink"]))):
+            path = os.path.join(self.folder.name, f"{name}.svg")
+            write(path, text)
+            self.pictures[name] = Gio.FileIcon.new(Gio.File.new_for_path(path))
+
+        Gtk.Settings.get_default().props.gtk_application_prefer_dark_theme = palette["window"] == DARK["window"]
+        style = Gtk.CssProvider()
+        style.load_from_data("".join(f"@define-color {name} {color};\n" for name, color in palette.items()).encode() + STYLE.encode())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        self.window = window = Gtk.ApplicationWindow(application=application) if application else Gtk.Window()
+        window.get_style_context().add_class("relay")
+        window.set_title("Bluetooth Relay")
+        window.set_resizable(False)
+        window.set_position(Gtk.WindowPosition.CENTER)
+        try:
+            window.set_icon(GdkPixbuf.Pixbuf.new_from_file_at_size(os.path.join(self.folder.name, "icon.svg"), 128, 128))
+        except GLib.Error:
+            pass
+        window.connect("delete-event", lambda *_: self._closing())
+        window.connect("key-press-event", self._key)
+        bar = Gtk.HeaderBar(show_close_button=True, decoration_layout=":minimize,close")
+        bar.set_custom_title(Gtk.Box())
+        small = Gtk.Image.new_from_gicon(self.pictures["icon"], Gtk.IconSize.MENU)
+        small.set_pixel_size(16)
+        bar.pack_start(small)
+        name = Gtk.Label(label="Bluetooth Relay")
+        name.get_style_context().add_class("name")
+        bar.pack_start(name)
+        window.set_titlebar(bar)
+
+        self.page = page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.get_style_context().add_class("page")
+        page.set_size_request(404, -1)
+        page.props.margin_start = page.props.margin_end = 28
+        page.props.margin_top, page.props.margin_bottom = 14, 24
+        window.add(page)
+        self._build_choice()
+        self._build_main()
+        page.show_all()
+        for widget in (self.choice, self.main, self.picker, self.secondary):
+            widget.hide()
+        bar.show_all()
+
+    def _build_choice(self):
+        self.choice = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.page.add(self.choice)
+        self._label(self.choice, "What should this computer do?", "title", wrap=True)
+        self._label(self.choice, "Run Bluetooth Relay on both computers and choose a different one on each.", "sub", wrap=True, top=8, bottom=20)
+        self.roles = {}
+        for role, picture, title, text in (("share", "laptop", "Share its Bluetooth", "Choose this on the one near your device."),
+                                           ("use", "desktop", "Use another computer's Bluetooth", "Choose this on the one running your app.")):
+            row, words = Gtk.Box(spacing=18), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            row.pack_start(self._picture(picture), False, False, 0)
+            row.pack_start(words, True, True, 0)
+            self._label(words, title, "strong")
+            self._label(words, text, "small sub", top=3)
+            self.roles[role] = button = self._button("row", lambda role=role: self.set_role(role), row)
+            button.get_accessible().set_name(f"{title}. {text}")
+            button.props.margin_bottom = 10 if role == "share" else 4
+            self.choice.add(button)
+
+    def _build_main(self):
+        self.main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.page.add(self.main)
+        self.title = self._label(self.main, style="title", wrap=True)
+        self.body = self._label(self.main, style="sub", wrap=True, top=8)
+        self.body.set_size_request(-1, 63)   # room for three lines, so the window keeps its height
+        line = Gtk.Box(spacing=18)
+        line.props.margin_top = 18
+        self.here_picture, self.there_picture = self._picture("laptop"), self._picture("desktop")
+        self.link = Gtk.Box(valign=Gtk.Align.CENTER)
+        self.link.get_style_context().add_class("link")
+        line.pack_start(self.here_picture, False, False, 0)
+        line.pack_start(self.link, True, True, 0)
+        line.pack_start(self.there_picture, False, False, 0)
+        self.main.add(line)
+        names = Gtk.Box(homogeneous=True)
+        names.props.margin_top = 8
+        self.main.add(names)
+        left, right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL), Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        names.pack_start(left, True, True, 0)
+        names.pack_start(right, True, True, 0)
+        self._label(left, "This computer", "small strong")
+        self.here = self._label(left, style="small sub", top=2)
+        self._label(right, "Other computer", "small strong", right=True)
+        self.there = self._label(right, style="small sub", right=True, top=2)
+
+        self.picker = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.picker.props.margin_top = 22
+        self._label(self.picker, "Bluetooth adapter", "small", bottom=6)
+        self.devices = Gtk.ComboBoxText()
+        self.devices.get_accessible().set_name("Bluetooth adapter")
+        words = self.devices.get_cells()[0]
+        words.props.ellipsize, words.props.max_width_chars = Pango.EllipsizeMode.END, 1
+        self.devices.connect("changed", lambda _: self._picked())
+        self.picker.add(self.devices)
+        self.main.add(self.picker)
+
+        buttons = Gtk.Box(spacing=10, homogeneous=True)
+        buttons.props.margin_top = 26
+        self.secondary = self._button("main", lambda: self.press("instead"))
+        self.primary = self._button("main", lambda: self.press("do"))
+        for button in (self.secondary, self.primary):
+            button.set_can_default(True)
+            buttons.pack_start(button, True, True, 0)
+        self.main.add(buttons)
+        self.change = self._button("text", lambda: self.set_role("use" if self.view["role"] == "share" else "share"))
+        self.change.props.halign = Gtk.Align.CENTER
+        self.change.props.margin_top = 8
+        self.main.add(self.change)
+
+    # ---- Showing
+    @staticmethod
+    def _set_class(widget, name, on):
+        context = widget.get_style_context()
+        (context.add_class if on else context.remove_class)(name)
+
+    def _set_link(self, state):
+        moves = Gtk.Settings.get_default().props.gtk_enable_animations
+        for name, on in (("busy", state == "busy"), ("on", state == "on"), ("left", self.view["role"] != "share"), ("moves", moves)):
+            self._set_class(self.link, name, on)
+
+    def _set_change(self, state):
+        """Shown, hidden but keeping its place, or gone."""
+        self.change.set_visible(state != "gone")
+        self.change.set_opacity(state == "shown")
+        self.change.set_sensitive(state == "shown")
+        self.page.props.margin_bottom = 24 if state == "gone" else 16
+
+    def show_choice(self):
+        self.main.hide()
+        self.choice.show()
+
+    def show(self, view):
+        self.view = view
+        share = view["role"] == "share"
+        self.choice.hide()
+        self.main.show()
+        self.title.set_text(view["title"])
+        self._set_class(self.title, "alert", view["problem"])
+        self._say(view["body"])
+        self.here_picture.set_from_gicon(self.pictures["laptop" if share else "desktop"], Gtk.IconSize.DND)
+        self.there_picture.set_from_gicon(self.pictures["desktop" if share else "laptop"], Gtk.IconSize.DND)
+        self.here.set_text(view["here"])
+        self.there.set_text(view["there"])
+        self.primary.set_label(view["primary"])
+        self.primary.set_visible(bool(view["primary"]))
+        self._set_class(self.primary, "solid", not view["quiet"])
+        self.secondary.set_label(view["secondary"])
+        self.secondary.set_visible(bool(view["secondary"]))
+        # Enter picks the safe choice when the window is asking about something.
+        (self.secondary if self.prompt and view["secondary"] else self.primary).grab_default()
+        self._set_link(view["link"])
+
+    def _say(self, text):
+        self.body.set_text(text)
+        # Only worth selecting when there is a command in it to copy.
+        self.body.set_selectable("sudo " in text)
+        if "sudo " in text:
+            self.body.select_region(0, 0)
+            if self.window.get_focus() in (None, self.body):
+                self.primary.grab_focus()
+
+    def refresh(self):
+        """Redraws from the real state. A problem stays on screen until the next action."""
+        if self.busy or self.prompt:
+            return
+        status = window_status(self.settings.get("role"))
+        if not status["role"]:
+            self.show_choice()
+            return
+        off = status["mode"] == "Off"
+        if off and status["role"] == "share":
+            self._list_adapters()
+        if off or status["linked"]:
+            self.note = ""
+        count, chosen = len(self.adapters or []), self.devices.get_active_id() is not None
+        view = window_view(status, count, chosen, self.note)
+        if self.problem:
+            view.update(title=self.problem[0], body=self.problem[1], problem=True)
+        if view != self.view or not self.main.get_visible():
+            self.show(view)
+        choosing = off and status["role"] == "share"
+        self.picker.set_visible(choosing and count > 1)
+        self.primary.set_sensitive(not (choosing and count and not chosen))
+        self.change.set_label("Use another computer's Bluetooth instead" if status["role"] == "share" else "Share this computer's Bluetooth instead")
+        self._set_change("gone" if status["mode"] == "On" else "shown")
+
+    def _list_adapters(self):
+        adapters = [(a.device, a.label) for a in own_adapters()]
+        if adapters == self.adapters:
+            return
+        self.adapters = adapters
+        wanted = self.settings.get("adapter") or load(CONFIG).get("adapter")
+        self.filling = True
+        self.devices.remove_all()
+        for device, label in adapters:
+            self.devices.append(device, label)
+        if len(adapters) == 1:
+            self.devices.set_active(0)
+        else:
+            self.devices.set_active_id(wanted)
+        self.filling = False
+
+    def _picked(self):
+        if not self.filling:
+            self._remember(adapter=self.devices.get_active_id())
+            self.refresh()
+
+    def _remember(self, **values):
+        self.settings.update(values)
+        try:
+            os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
+            save(self.settings_path, self.settings)
+        except OSError:
+            pass   # it will ask again next time
+
+    def _tick(self):
+        self.refresh()
+        return True
+
+    # ---- Doing
+    def set_role(self, role):
+        self._remember(role=role)
+        self.problem = None
+        self.refresh()
+        self.primary.grab_focus()
+
+    def press(self, which):
+        action = self.view[which]
+        if self.busy or not action:
+            return
+        if action == "close":
+            self.close()
+        elif action == "keep":
+            self.prompt = None
+            self.view = None
+            self.refresh()
+        elif action == "check":
+            self.problem = None
+            self.refresh()
+        else:
+            command = [action]
+            if action == "share":
+                command += ["--adapter", self.devices.get_active_id()]
+            self._run(command)
+
+    def _run(self, command):
+        action = "unshare" if command[0] == "stop" and self.view["role"] == "share" else command[0]
+        title, failed = self.WORDS[action]
+        self.busy, self.problem, self.note = True, None, ""
+        self.title.set_text(title)
+        self._set_class(self.title, "alert", False)
+        self._say("")
+        self.primary.set_sensitive(False)
+        self.secondary.set_sensitive(False)
+        self.picker.set_sensitive(False)
+        if self.change.get_visible():
+            self._set_change("kept")
+        self._set_link("busy")
+
+        def progress(text):
+            if text.startswith(FIREWALL):
+                self.note = text
+            elif text.endswith("..."):
+                self._say(text)
+
+        def work():
+            problem = None
+            try:
+                self.administrator.run(command, lambda text: GLib.idle_add(progress, text))
+            except Declined:
+                problem = "declined"
+            except (Problem, OSError, ValueError) as e:
+                problem = str(e)
+            GLib.idle_add(self._finished, action, failed, problem)
+
+        self.worker.submit(work)
+
+    def _finished(self, action, failed, problem):
+        self.busy = False
+        self.view = None
+        for widget in (self.primary, self.secondary, self.picker):
+            widget.set_sensitive(True)
+        if action == "uninstall" and problem != "declined":
+            if problem:
+                self._ask("remove", failed, problem, "Try again", "uninstall", "Cancel", "close", problem=True)
+            else:
+                self._ask("removed", "Bluetooth Relay was removed", "You can close this window.", "Close", "close")
+        elif action == "uninstall":
+            self.ask_removal()
+        else:
+            self.problem = (failed, problem) if problem and problem != "declined" else None
+            self.refresh()
+        self.primary.grab_focus()
+
+    # ---- Asking first, and closing
+    def _ask(self, prompt, title, body, primary, do, secondary="", instead="", problem=False, here="", there=""):
+        self.prompt = prompt
+        self.show({"title": title, "body": body, "link": "off", "primary": primary, "do": do, "quiet": True, "secondary": secondary, "instead": instead,
+                   "problem": problem, "role": window_status(self.settings.get("role"))["role"], "here": here, "there": there})
+        self.picker.hide()
+        self._set_change("gone")
+
+    def ask_removal(self):
+        if not self.busy:
+            self._ask("remove", "Remove Bluetooth Relay?", "This removes the app. Your own Bluetooth is turned back on first if it's off.", "Remove", "uninstall", "Cancel", "close")
+
+    def _closing(self):
+        """Returns True to stay open."""
+        if self.busy:
+            return True
+        if not self.prompt and self.settings.get("role"):
+            status = window_status(self.settings["role"])
+            if status["role"] == "use" and status["mode"] == "On":
+                until = " Until then, this computer's own Bluetooth stays off." if status["own"] else ""
+                self._ask("close", "Close while still connected?", f"The link stays up. Open Bluetooth Relay again when you want to end it.{until}",
+                          "Close anyway", "close", "Keep open", "keep", here=status["here"], there=status["there"])
+                self._set_link("on" if status["linked"] else "off")
+                return True
+        self.administrator.close()
+        return False
+
+    def close(self):
+        self.administrator.close()
+        self.window.destroy()
+
+    def _key(self, _, event):
+        if event.keyval == Gdk.KEY_Escape and self.prompt and self.view["secondary"]:
+            self.press("instead")
+            return True
+        return False
+
+
+def window(args):
+    load_toolkit()
+    GLib.set_prgname("bluetooth-relay")   # ties the window to its entry in the app menu
+    GLib.set_application_name("Bluetooth Relay")
+    application = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    opened = []
+
+    def launched(_, command):   # a second launch arrives here too, in the first one's window
+        if not opened:
+            opened.append(Window(application))
+            opened[0].refresh()
+            opened[0].window.show()
+        if "--remove" in command.get_arguments():
+            opened[0].ask_removal()
+        opened[0].window.present()
+        return 0
+
+    application.connect("command-line", launched)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    sys.exit(application.run(["bluetooth-relay"] + (["--remove"] if args.remove else [])))
+
+
+# ---------------------------------------------------------------- Commands
+def need_root():
+    if os.geteuid() != 0:
+        raise Problem(f"This needs administrator rights. Run it again with sudo: sudo bluetooth-relay {' '.join(sys.argv[1:])}")
+
+
+def sharing_active():
+    return run("systemctl", "is-active", "--quiet", "bluetooth-relay").returncode == 0 if shutil.which("systemctl") else False
+
+
+def need_service():
+    if not shutil.which("systemctl"):
+        raise Problem("This computer doesn't use systemd. To share, keep this running instead: sudo bluetooth-relay serve")
+    if not os.path.exists(UNIT):
+        raise Problem("Install it first: sudo ./bluetooth-relay install")
+
+
+def systemctl(*command):
+    result = run("systemctl", *command)
+    if result.returncode:
+        raise Problem(result.stdout.strip() or "systemctl failed.")
+
+
+def share(args):
+    need_root()
+    need_service()
+    if load(USING):
+        raise Problem("This computer is using another computer's Bluetooth. Switch back first.", "To switch back: sudo bluetooth-relay stop")
+    config = load(CONFIG)
+    if args.adapter:
+        config["adapter"] = choose_adapter(args.adapter).device
+    if args.only:
+        try:
+            config["only"] = None if args.only == "anyone" else str(ipaddress.ip_address(args.only))
+        except ValueError:
+            raise Problem(f"{args.only} isn't an IP address.") from None
+    if not sharing_active():
+        try:
+            choose_adapter(config.get("adapter"))
+        except Problem:
+            if args.adapter or not config.get("adapter"):
+                raise
+            config["adapter"] = None   # the remembered adapter is gone, so look again
+            choose_adapter(None)
+    save(CONFIG, config)
+    if os.path.exists(SHARING):
+        os.remove(SHARING)
+    systemctl("restart", "bluetooth-relay")
+    state = wait_until(lambda: load(SHARING), 30)
+    if not state or state.get("problem"):
+        systemctl("stop", "bluetooth-relay")
+        raise Problem((state or {}).get("problem") or "Sharing didn't start. Run 'journalctl -u bluetooth-relay' for the reason.")
+    print(f"Sharing {state['adapter']}")
+    for address in home_networks():
+        print(f"This computer's address: {address}")
+    print("On the other computer, press 'Use remote Bluetooth' or run: sudo bluetooth-relay use")
+    firewall = run("ufw", "status").stdout if shutil.which("ufw") else ""
+    if "active" in firewall.split() and str(PORT) not in firewall:
+        print(f"{FIREWALL} If the other computer can't connect, run: sudo ufw allow proto tcp from 192.168.0.0/16 to any port {PORT}")
+
+
+def stop(_):
+    need_root()
+    did = False
+    if sharing_active():
+        systemctl("stop", "bluetooth-relay")
+        did = True
+        print("Stopped sharing. This computer has its Bluetooth back.")
+        if run("systemctl", "is-enabled", "--quiet", "bluetooth-relay").returncode == 0:
+            print("It will share again after a restart. To change that: sudo bluetooth-relay boot off")
+    if os.path.exists(SHARING):
+        os.remove(SHARING)
+    state = load(USING)
+    if state:
+        restore(state)
+        did = True
+        print("Switched back to this computer's own Bluetooth." if state.get("off") else "Disconnected.")
+    if not did:
+        print("Nothing to stop.")
+
+
+def status(_):
+    state, using = load(SHARING), load(USING)
+    if sharing_active() and state:
+        print(state.get("problem") or f"Sharing {state.get('adapter')}")
+        if state.get("client"):
+            print(f"In use by {state['client']}")
+        elif not state.get("problem"):
+            print("Waiting for the other computer.")
+    elif using:
+        if remote_adapter():
+            print(f"Using the Bluetooth of {using.get('address')}")
+        else:
+            print("The link was lost. Run 'sudo bluetooth-relay use' to reconnect, or 'sudo bluetooth-relay stop' to switch back.")
+    else:
+        print("Not sharing, and not using another computer's Bluetooth.")
+    adapters = own_adapters()
+    if adapters:
+        print("This computer's adapters:")
+        for a in adapters:
+            print(f"  {a.label}")
+
+
+def boot(args):
+    need_root()
+    need_service()
+    systemctl("enable" if args.when == "on" else "disable", "bluetooth-relay")
+    print("Sharing will start with the computer." if args.when == "on" else "Sharing won't start by itself.")
+
+
+def install(_):
+    need_root()
+    source = os.path.realpath(__file__)
+    if source != PROGRAM:
+        with open(source, "rb") as f:   # Linux can't run it with the line endings Windows may have added
+            program = f.read().replace(b"\r\n", b"\n")
+        with open(PROGRAM, "wb") as f:
+            f.write(program)
+    os.chmod(PROGRAM, 0o755)
+    if shutil.which("systemctl"):
+        with open(UNIT, "w", encoding="ascii") as f:
+            f.write(SERVICE)
+        systemctl("daemon-reload")
+    for path, text in ((MENU_ENTRY, MENU), (MENU_ICON, ICON), (PASSWORD_PROMPT, POLICY)):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(path, 0o644)
+        except OSError as e:   # some systems keep these folders read-only; the commands still work
+            print(f"Left out {path}: {e.strerror}.")
+    print("Installed. It's in your app menu as Bluetooth Relay, or use these commands.")
+    print("To share this computer's Bluetooth: sudo bluetooth-relay share")
+    print("To use another computer's: sudo bluetooth-relay use")
+
+
+def uninstall(args):
+    need_root()
+    if os.path.exists(UNIT):
+        systemctl("disable", "bluetooth-relay")
+    stop(args)
+    if os.path.exists(UNIT):
+        os.remove(UNIT)
+        systemctl("daemon-reload")
+    for path in (CONFIG, MENU_ENTRY, MENU_ICON, PASSWORD_PROMPT, PROGRAM):
+        if os.path.exists(path):
+            os.remove(path)
+    print("Bluetooth Relay was removed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="bluetooth-relay", description="Share this computer's Bluetooth over the home network, or use another computer's.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add(name, function, text=None):
+        command = commands.add_parser(name, help=text, description=text) if text else commands.add_parser(name)
+        command.set_defaults(function=function)
+        return command
+
+    c = add("share", share, "let another computer use this one's Bluetooth")
+    c.add_argument("--adapter", help="which adapter, such as hci0, if there is more than one")
+    c.add_argument("--only", metavar="ADDRESS", help="accept only this computer ('anyone' to undo)")
+    c = add("use", use, "use another computer's Bluetooth in place of this one's")
+    c.add_argument("address", nargs="?", help="its IP address; found automatically if left out")
+    add("stop", stop, "stop sharing, or switch back to this computer's own Bluetooth")
+    add("status", status, "show what is happening now")
+    c = add("boot", boot, "start sharing with the computer, or not")
+    c.add_argument("when", choices=["on", "off"])
+    c = add("window", window, "open the window; also what happens with no command on a desktop")
+    c.add_argument("--remove", action="store_true", help="ask to remove this program")
+    add("install", install, "install or update this program")
+    add("uninstall", uninstall, "stop everything and remove this program")
+    add("serve", serve)
+    add("helper", helper)
+    desktop = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    args = parser.parse_args(["window"] if len(sys.argv) == 1 and desktop and os.geteuid() != 0 else None)
+    if not args.command:
+        parser.print_help()
+        return 0
+    try:
+        args.function(args)
+        return 0
+    except Problem as e:
+        print(e, file=sys.stderr)
+        if e.hint and not os.environ.get("BLUETOOTH_RELAY_WINDOW"):
+            print(e.hint, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
